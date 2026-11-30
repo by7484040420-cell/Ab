@@ -13,6 +13,7 @@ import {
   BadgeIndianRupee,
   Phone,
   Radio,
+  Square,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -33,6 +34,14 @@ import type {
   TelephonyProviderCapability,
 } from '../types';
 
+interface AutoDialerStatus {
+  running: boolean;
+  campaignId: number | null;
+  callMode: 'live' | 'demo';
+  currentCallId: number | null;
+  currentCustomerName: string;
+}
+
 interface RecoveryOverviewResponse {
   recoveryAgent: Agent;
   customers: Customer[];
@@ -43,6 +52,7 @@ interface RecoveryOverviewResponse {
     whatsappLiveConfigured: boolean;
     freeLinkModeAvailable: boolean;
   };
+  autoDialer?: AutoDialerStatus;
 }
 
 interface RecoveryViewProps {
@@ -87,13 +97,21 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({ onOpenCall }) => {
   const [providerStatus, setProviderStatus] = useState<TelephonyProviderCapability | null>(null);
   const [creatingCampaign, setCreatingCampaign] = useState(false);
   const [runningBatch, setRunningBatch] = useState(false);
+  const [autoDialer, setAutoDialer] = useState<AutoDialerStatus>({
+    running: false,
+    campaignId: null,
+    callMode: 'demo',
+    currentCallId: null,
+    currentCustomerName: '',
+  });
+  const [togglingAutoDialer, setTogglingAutoDialer] = useState(false);
   const [callingId, setCallingId] = useState<number | null>(null);
   const [sendingMsgId, setSendingMsgId] = useState<number | null>(null);
   const [filterText, setFilterText] = useState('');
 
-  const loadOverview = async () => {
+  const loadOverview = async (silent = false) => {
     if (!activeBusiness) return;
-    setLoading(true);
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const [res, telRes] = await Promise.all([
@@ -108,30 +126,43 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({ onOpenCall }) => {
       setCampaigns(res.campaigns);
       setDispatches(res.dispatches);
       setMsgCaps(res.messagingCapabilities);
+      if (res.autoDialer) {
+        setAutoDialer(res.autoDialer);
+      }
       setTelConfig(telRes.config);
       setProviderStatus(telRes.activeProviderStatus);
 
-      const readyForLive = Boolean(
-        telRes.config &&
-          telRes.config.provider !== 'demo' &&
-          telRes.activeProviderStatus?.credentialsConfigured &&
-          telRes.activeProviderStatus?.realCallingEnabled &&
-          activeBusiness.complianceVerified &&
-          telRes.config.complianceApproved
-      );
-      if (readyForLive) {
-        setCallMode('live');
+      if (!silent) {
+        const readyForLive = Boolean(
+          telRes.config &&
+            telRes.config.provider !== 'demo' &&
+            telRes.activeProviderStatus?.credentialsConfigured &&
+            telRes.activeProviderStatus?.realCallingEnabled &&
+            activeBusiness.complianceVerified &&
+            telRes.config.complianceApproved
+        );
+        if (readyForLive) {
+          setCallMode('live');
+        }
       }
     } catch (err: any) {
       setError(err?.message || 'Failed to load recovery desk.');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     loadOverview();
   }, [activeBusiness?.id]);
+
+  useEffect(() => {
+    if (!autoDialer.running || !activeBusiness) return;
+    const timer = setInterval(() => {
+      void loadOverview(true);
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [autoDialer.running, activeBusiness?.id]);
 
   if (!activeBusiness) return null;
 
@@ -275,6 +306,78 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({ onOpenCall }) => {
     } finally {
       setCreatingCampaign(false);
       setRunningBatch(false);
+    }
+  };
+
+  const handleStartAutoDialer = async () => {
+    if (!recoveryAgent) return;
+    setTogglingAutoDialer(true);
+    setError(null);
+    setNotice(null);
+    try {
+      let campaignId = activeCampaign?.id;
+      if (!campaignId || activeCampaign.callMode !== callMode || activeCampaign.dailyLimit !== dailyLimit) {
+        const created = await apiFetch<RecoveryCampaign>(
+          `/api/businesses/${activeBusiness.id}/recovery/campaigns`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              name: `Daily Auto-Dialer · ${new Date().toLocaleDateString('en-IN')}`,
+              agentId: recoveryAgent.id,
+              dailyLimit,
+              callMode,
+              autoSendLinks: true,
+            }),
+          }
+        );
+        campaignId = created.id;
+      }
+
+      await apiFetch(`/api/businesses/${activeBusiness.id}/recovery/campaigns/${campaignId}/auto-start`, {
+        method: 'POST',
+        body: JSON.stringify({ callMode }),
+      });
+
+      setNotice(
+        callMode === 'live'
+          ? 'Sequential Live Auto-Dialer started! Calling 1 customer at a time, talking, hanging up, sending links, and automatically dialing the next.'
+          : 'Sequential AI Auto-Dialer started! Processing 1 customer at a time sequentially across your list.'
+      );
+      await loadOverview(true);
+    } catch (err: any) {
+      setError(err?.message || 'Unable to start sequential auto-dialer.');
+    } finally {
+      setTogglingAutoDialer(false);
+    }
+  };
+
+  const handleStopAutoDialer = async () => {
+    const campaignId = autoDialer.campaignId || activeCampaign?.id;
+    if (!campaignId) return;
+    setTogglingAutoDialer(true);
+    setError(null);
+    try {
+      await apiFetch(`/api/businesses/${activeBusiness.id}/recovery/campaigns/${campaignId}/auto-stop`, {
+        method: 'POST',
+      });
+      setNotice('Sequential Auto-Dialer paused.');
+      await loadOverview(true);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to pause auto-dialer.');
+    } finally {
+      setTogglingAutoDialer(false);
+    }
+  };
+
+  const handleWatchActiveCall = async () => {
+    if (!autoDialer.currentCallId) return;
+    try {
+      const call = await apiFetch<CallRecord>(
+        `/api/businesses/${activeBusiness.id}/calls/${autoDialer.currentCallId}`
+      );
+      onOpenCall(call);
+    } catch (err: any) {
+      setError(err?.message || 'Could not open active call.');
     }
   };
 
@@ -632,37 +735,67 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({ onOpenCall }) => {
             </div>
 
             <div className="flex-1 flex flex-wrap items-end gap-2 pt-2 sm:pt-4">
-              <button
-                type="button"
-                disabled={runningBatch || creatingCampaign || pendingEligible.length === 0}
-                onClick={() => ensureCampaignAndRunBatch(3)}
-                className="min-h-[44px] px-4 py-2 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs sm:text-sm font-semibold rounded-lg inline-flex items-center gap-2 cursor-pointer"
-              >
-                <Play className="w-4 h-4" />
-                <span>
-                  {runningBatch
-                    ? 'Processing...'
-                    : callMode === 'live'
-                    ? 'Dial Next 3 Real Phones'
-                    : 'Test Next 3 (Free AI)'}
-                </span>
-              </button>
+              {autoDialer.running ? (
+                <button
+                  type="button"
+                  disabled={togglingAutoDialer}
+                  onClick={handleStopAutoDialer}
+                  className="min-h-[44px] px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold rounded-lg inline-flex items-center gap-2 cursor-pointer"
+                >
+                  <Square className="w-4 h-4" />
+                  <span>{togglingAutoDialer ? 'Stopping...' : 'Pause Auto-Dialer'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={togglingAutoDialer || pendingEligible.length === 0}
+                  onClick={handleStartAutoDialer}
+                  className="min-h-[44px] px-4 py-2 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs sm:text-sm font-semibold rounded-lg inline-flex items-center gap-2 cursor-pointer"
+                >
+                  <Play className="w-4 h-4" />
+                  <span>
+                    {togglingAutoDialer
+                      ? 'Starting...'
+                      : `Auto-Call All (${pendingEligible.length}) 1-by-1`}
+                  </span>
+                </button>
+              )}
 
               <button
                 type="button"
-                disabled={runningBatch || creatingCampaign || pendingEligible.length === 0}
-                onClick={() => ensureCampaignAndRunBatch(10)}
+                disabled={runningBatch || creatingCampaign || autoDialer.running || pendingEligible.length === 0}
+                onClick={() => ensureCampaignAndRunBatch(3)}
                 className="min-h-[44px] px-4 py-2 bg-[#0B1426] hover:bg-slate-800 disabled:opacity-50 text-white text-xs sm:text-sm font-semibold rounded-lg cursor-pointer"
               >
-                Run Next 10
+                {runningBatch ? 'Processing...' : 'Run Next 3'}
               </button>
             </div>
           </div>
 
+          {autoDialer.running && (
+            <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="text-blue-900 font-medium">
+                <span className="font-bold">AUTO-DIALER LIVE ({autoDialer.callMode.toUpperCase()}):</span>{' '}
+                {autoDialer.currentCustomerName
+                  ? `Currently calling ${autoDialer.currentCustomerName} — automatically calls next after hangup.`
+                  : 'Moving to next customer in queue...'}
+              </div>
+              {autoDialer.currentCallId && (
+                <button
+                  type="button"
+                  onClick={handleWatchActiveCall}
+                  className="px-3 py-1 bg-[#2563EB] text-white font-semibold rounded-md cursor-pointer"
+                >
+                  Watch Live Call
+                </button>
+              )}
+            </div>
+          )}
+
           <p className="text-xs text-slate-500">
-            Select <strong>Real Phone Call</strong> once Twilio/Exotel keys are configured in server
-            secrets (Twilio Free Trial works on verified numbers at ₹0), or use{' '}
-            <strong>Call SIM</strong> below to dial directly from your phone.
+            <strong>Auto-Call All 1-by-1</strong> automatically calls Customer #1, talks politely,
+            hangs up, prepares WhatsApp &amp; SMS payment links, and immediately dials Customer #2
+            across your entire 100–200 list.
           </p>
         </div>
 

@@ -767,6 +767,25 @@ export async function incrementCampaignCounters(
   }
 }
 
+export async function updateRecoveryCampaignStatus(
+  businessId: number,
+  campaignId: number,
+  updates: { status?: string; callMode?: string }
+) {
+  try {
+    const updated = await db
+      .update(recoveryCampaigns)
+      .set(updates)
+      .where(
+        and(eq(recoveryCampaigns.id, campaignId), eq(recoveryCampaigns.businessId, businessId))
+      )
+      .returning();
+    return updated[0] ?? null;
+  } catch (error) {
+    handleDbError('Failed to update campaign status', error);
+  }
+}
+
 export async function listMessageDispatches(businessId: number) {
   try {
     return await db

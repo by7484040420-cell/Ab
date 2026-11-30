@@ -34,6 +34,7 @@ export interface AiTurnOutput {
   detectedLanguage: string;
   shouldTransferToHuman: boolean;
   customerOptedOut: boolean;
+  shouldEndCall: boolean;
   agreedToPay: boolean;
   sendPaymentLink: boolean;
   promiseToPayDate: string;
@@ -97,7 +98,8 @@ Loan / Credit Card Recovery Guidelines (RBI Fair Practices Code Compliant):
 - Calmly explain the practical impact ("nuksan") of delaying payment: CIBIL/credit score drop affecting future loans or credit cards, extra late payment penalty/interest charges, and avoidable recovery follow-ups.
 - Gently encourage them to clear the due today or confirm a Promise-to-Pay (PTP) date, and clearly tell them: "Aap apne ${customerContext.lenderName || 'lender'} app se directly pay kar sakte hain, hum aapko WhatsApp aur SMS par payment link bhej rahe hain."
 - Set sendPaymentLink=true whenever you mention or offer sending the WhatsApp/SMS payment link or when the customer asks for the link.
-- Set agreedToPay=true if the customer agrees to pay today or commits to a payment date (capture date/day in promiseToPayDate).`
+- Set agreedToPay=true if the customer agrees to pay today or commits to a payment date (capture date/day in promiseToPayDate).
+- Once the customer confirms they will pay (or says goodbye / "rakhta hoon" / "ok thank you") and you have confirmed sending the WhatsApp/SMS payment link, politely say thank you and goodbye ("Dhanyavaad, aapka din shubh ho") and set shouldEndCall=true so the system hangs up cleanly and moves to the next customer.`
       : '';
 
     const systemInstruction = `You are "${agent.name}", an AI voice assistant calling on behalf of "${agent.businessName}".
@@ -152,6 +154,10 @@ ${agent.instructions}
               type: Type.BOOLEAN,
               description: 'True if the caller asked to opt out or stop future calls.',
             },
+            shouldEndCall: {
+              type: Type.BOOLEAN,
+              description: 'True once the caller agrees to pay / confirms a date or the conversation has politely concluded so the call can hang up.',
+            },
             agreedToPay: {
               type: Type.BOOLEAN,
               description: 'True if the customer agreed to pay or promised a repayment date.',
@@ -170,6 +176,7 @@ ${agent.instructions}
             'detectedLanguage',
             'shouldTransferToHuman',
             'customerOptedOut',
+            'shouldEndCall',
             'agreedToPay',
             'sendPaymentLink',
             'promiseToPayDate',
@@ -188,6 +195,7 @@ ${agent.instructions}
       detectedLanguage: string;
       shouldTransferToHuman: boolean;
       customerOptedOut: boolean;
+      shouldEndCall: boolean;
       agreedToPay: boolean;
       sendPaymentLink: boolean;
       promiseToPayDate: string;
@@ -198,6 +206,7 @@ ${agent.instructions}
       detectedLanguage: parsed.detectedLanguage || agent.language,
       shouldTransferToHuman: Boolean(parsed.shouldTransferToHuman),
       customerOptedOut: Boolean(parsed.customerOptedOut),
+      shouldEndCall: Boolean(parsed.shouldEndCall),
       agreedToPay: Boolean(parsed.agreedToPay),
       sendPaymentLink: Boolean(parsed.sendPaymentLink),
       promiseToPayDate: parsed.promiseToPayDate || '',

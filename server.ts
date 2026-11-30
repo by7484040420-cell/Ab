@@ -38,6 +38,7 @@ import {
   updateBusinessCompliance,
   updateCallRecord,
   updateCustomerCompliance,
+  updateRecoveryCampaignStatus,
   upsertCustomer,
   upsertTelephonyConfig,
   verifyBusinessAccess,
@@ -146,6 +147,336 @@ function getPublicBaseUrl(req: Request): string {
   const isLocal = host.startsWith('localhost') || host.startsWith('127.0.0.1');
   const proto = isLocal ? 'http' : req.get('x-forwarded-proto') || 'https';
   return `${proto}://${host}`;
+}
+
+interface SequentialAutoDialerState {
+  businessId: number;
+  campaignId: number;
+  callMode: 'live' | 'demo';
+  running: boolean;
+  currentCallId: number | null;
+  currentCustomerId: number | null;
+  currentCustomerName: string;
+  baseUrl: string;
+  actorUid: string;
+  actorEmail: string;
+  nextTimer?: ReturnType<typeof setTimeout>;
+  watchdogTimer?: ReturnType<typeof setTimeout>;
+}
+
+const autoDialers = new Map<number, SequentialAutoDialerState>();
+
+function clearDialerTimers(state: SequentialAutoDialerState) {
+  if (state.nextTimer) {
+    clearTimeout(state.nextTimer);
+    state.nextTimer = undefined;
+  }
+  if (state.watchdogTimer) {
+    clearTimeout(state.watchdogTimer);
+    state.watchdogTimer = undefined;
+  }
+}
+
+async function stopSequentialDialer(businessId: number, status: 'paused' | 'completed' = 'paused') {
+  const existing = autoDialers.get(businessId);
+  if (existing) {
+    existing.running = false;
+    clearDialerTimers(existing);
+    await updateRecoveryCampaignStatus(businessId, existing.campaignId, { status }).catch(() => {});
+    autoDialers.delete(businessId);
+  }
+}
+
+async function advanceSequentialDialerAfterCall(businessId: number, finishedCallId: number) {
+  const state = autoDialers.get(businessId);
+  if (!state || !state.running || state.currentCallId !== finishedCallId) return;
+
+  clearDialerTimers(state);
+  state.currentCallId = null;
+  const customerId = state.currentCustomerId;
+  state.currentCustomerId = null;
+  state.currentCustomerName = '';
+
+  try {
+    const [campaign, finishedCall, customer] = await Promise.all([
+      getRecoveryCampaignById(businessId, state.campaignId),
+      getCallById(businessId, finishedCallId),
+      customerId ? getCustomerById(businessId, customerId) : Promise.resolve(null),
+    ]);
+
+    let linksSent = 0;
+    if (
+      campaign &&
+      campaign.autoSendLinks &&
+      customer &&
+      !customer.dncStatus &&
+      !customer.optedOut &&
+      finishedCall?.status !== 'opted_out'
+    ) {
+      const existingDispatches = await listMessageDispatches(businessId);
+      const alreadySentForCall = existingDispatches.some((d) => d.callId === finishedCallId);
+      if (!alreadySentForCall) {
+        const agent = campaign.agentId ? await getAgentById(businessId, campaign.agentId) : null;
+        const sent = await sendRecoveryLinksForCustomer({
+          businessId,
+          customer,
+          callId: finishedCallId,
+          channels: ['whatsapp', 'sms'],
+          language: agent?.language || 'Hinglish',
+        });
+        linksSent = sent.length;
+      }
+    }
+
+    const agreedDelta =
+      customer && (customer.recoveryStatus === 'agreed_to_pay' || customer.recoveryStatus === 'promise_to_pay')
+        ? 1
+        : 0;
+
+    await incrementCampaignCounters(businessId, state.campaignId, {
+      callsCompleted: 1,
+      agreedCount: agreedDelta,
+      linksSentCount: linksSent,
+    });
+  } catch (err) {
+    console.error('Sequential dialer post-call accounting error:', err);
+  }
+
+  if (state.running) {
+    state.nextTimer = setTimeout(() => {
+      void runNextSequentialCallForBusiness(businessId);
+    }, 2500);
+  }
+}
+
+async function runNextSequentialCallForBusiness(businessId: number) {
+  const state = autoDialers.get(businessId);
+  if (!state || !state.running) return;
+  if (state.currentCallId !== null) return;
+
+  try {
+    const [biz, campaign, allCustomers] = await Promise.all([
+      getBusinessById(businessId),
+      getRecoveryCampaignById(businessId, state.campaignId),
+      listCustomers(businessId),
+    ]);
+
+    if (!biz || !campaign || campaign.status !== 'active') {
+      await stopSequentialDialer(businessId, 'paused');
+      return;
+    }
+
+    if (campaign.callsCompleted >= campaign.dailyLimit) {
+      await stopSequentialDialer(businessId, 'completed');
+      return;
+    }
+
+    const nextBorrower = allCustomers.find(
+      (c) => c.consentObtained && !c.dncStatus && !c.optedOut && c.recoveryStatus === 'pending'
+    );
+
+    if (!nextBorrower) {
+      await stopSequentialDialer(businessId, 'completed');
+      return;
+    }
+
+    const agent =
+      (campaign.agentId ? await getAgentById(businessId, campaign.agentId) : null) ||
+      (await ensureRecoveryAgentForBusiness(businessId, biz.name));
+
+    const customerCtx = buildCustomerRecoveryContext(nextBorrower);
+    const aiProvider = getVoiceAiProvider();
+
+    if (state.callMode === 'live') {
+      const telConfig = await getTelephonyConfig(businessId);
+      const activeProviderKey = telConfig?.provider || 'demo';
+      const providerCaps = getTelephonyProvider(activeProviderKey);
+      const gate = evaluateOutgoingCallCompliance(
+        {
+          requestedMode: 'live',
+          consentObtained: true,
+          dncStatus: false,
+          optedOut: false,
+          isMarketingCall: false,
+          businessBulkMarketingEnabled: biz.bulkMarketingEnabled,
+          businessComplianceVerified: biz.complianceVerified,
+          telephonyCredentialsConfigured: providerCaps.credentialsConfigured,
+          telephonyComplianceApproved: telConfig?.complianceApproved ?? false,
+        },
+        activeProviderKey
+      );
+      if (!gate.allowed || biz.balancePaise < RATE_PER_MINUTE_PAISE) {
+        await stopSequentialDialer(businessId, 'paused');
+        return;
+      }
+
+      const call = await createCallRecord({
+        businessId,
+        agentId: agent.id,
+        agentName: agent.name,
+        customerId: nextBorrower.id,
+        customerName: nextBorrower.name,
+        customerPhone: normalizeE164Phone(nextBorrower.phone),
+        direction: 'outgoing',
+        status: 'in_progress',
+        isDemo: false,
+        provider: activeProviderKey,
+        recordingConsent: true,
+        transcript: [
+          {
+            speaker: 'system',
+            text: `AUTO-DIALER CALLING ${nextBorrower.name} (${normalizeE164Phone(
+              nextBorrower.phone
+            )}) via ${providerCaps.name}...`,
+            timestamp: new Date().toISOString(),
+          },
+        ],
+      });
+
+      state.currentCallId = call.id;
+      state.currentCustomerId = nextBorrower.id;
+      state.currentCustomerName = nextBorrower.name;
+
+      try {
+        const adapter = getTelephonyAdapter(activeProviderKey);
+        if (!adapter.placeOutboundCall) {
+          throw new Error('Selected telephony provider does not support outbound calling.');
+        }
+        const webhookToken = signWebhookToken(call.id, businessId);
+        const dispatch = await (adapter as any).placeOutboundCall({
+          callId: call.id,
+          toPhone: nextBorrower.phone,
+          fromPhone: telConfig?.businessPhoneNumber,
+          recordingConsent: true,
+          publicBaseUrl: state.baseUrl,
+          webhookToken,
+        });
+
+        await updateCallRecord(businessId, call.id, {
+          providerCallSid: dispatch.providerCallSid,
+        });
+        await updateCustomerCompliance(businessId, nextBorrower.id, {
+          recoveryStatus: 'called',
+        });
+
+        // Safety watchdog in case carrier webhook takes >180s
+        state.watchdogTimer = setTimeout(() => {
+          void (async () => {
+            const latest = await getCallById(businessId, call.id);
+            if (latest && latest.status === 'in_progress') {
+              await updateCallRecord(businessId, call.id, {
+                status: 'completed',
+                summary: latest.summary || 'Live auto-dialer call timed out waiting for carrier completion.',
+                endedAt: new Date(),
+              });
+            }
+            await advanceSequentialDialerAfterCall(businessId, call.id);
+          })();
+        }, 180000);
+      } catch (err: any) {
+        await updateCallRecord(businessId, call.id, {
+          status: 'missed',
+          failureReason: err?.message || 'Carrier failed',
+          summary: `Auto-dialer carrier error: ${err?.message || 'Failed'}`,
+          endedAt: new Date(),
+        });
+        await updateCustomerCompliance(businessId, nextBorrower.id, {
+          recoveryStatus: 'called',
+        });
+        await advanceSequentialDialerAfterCall(businessId, call.id);
+      }
+      return;
+    }
+
+    // DEMO / Free Sequential Mode: 1 borrower at a time, polite AI call -> hang up -> send links -> next!
+    const greeting = await aiProvider.generateReply({
+      agent: {
+        name: agent.name,
+        language: agent.language,
+        voice: agent.voice,
+        purpose: agent.purpose,
+        instructions: agent.instructions,
+        disclosureText: agent.disclosureText,
+        businessName: biz.name,
+      },
+      history: [],
+      isInitialGreeting: true,
+      direction: 'outgoing',
+      customerContext: customerCtx,
+    });
+
+    const call = await createCallRecord({
+      businessId,
+      agentId: agent.id,
+      agentName: agent.name,
+      customerId: nextBorrower.id,
+      customerName: nextBorrower.name,
+      customerPhone: nextBorrower.phone,
+      direction: 'outgoing',
+      status: 'in_progress',
+      isDemo: true,
+      provider: 'demo',
+      recordingConsent: true,
+      transcript: [
+        {
+          speaker: 'system',
+          text: `AUTO-DIALER CALLING ${nextBorrower.name} (${nextBorrower.accountType}, Due Rs.${Math.round(
+            (nextBorrower.dueAmountPaise || 0) / 100
+          )})...`,
+          timestamp: new Date().toISOString(),
+        },
+        {
+          speaker: 'ai',
+          text: greeting.reply,
+          timestamp: new Date().toISOString(),
+          language: greeting.detectedLanguage,
+        },
+      ],
+    });
+
+    state.currentCallId = call.id;
+    state.currentCustomerId = nextBorrower.id;
+    state.currentCustomerName = nextBorrower.name;
+
+    state.watchdogTimer = setTimeout(() => {
+      void (async () => {
+        try {
+          const curState = autoDialers.get(businessId);
+          if (!curState || !curState.running || curState.currentCallId !== call.id) return;
+
+          const latest = await getCallById(businessId, call.id);
+          if (latest && latest.status === 'in_progress') {
+            const finalTranscript: TranscriptTurn[] = [
+              ...(Array.isArray(latest.transcript) ? latest.transcript : []),
+              {
+                speaker: 'system',
+                text: 'Polite AI call completed & hung up. Moving to next customer after preparing WhatsApp & SMS payment links.',
+                timestamp: new Date().toISOString(),
+              },
+            ];
+            await updateCallRecord(businessId, call.id, {
+              status: 'completed',
+              durationSeconds: 36,
+              recordingUrl: `demo-recording://call-${call.id}-consented-transcript`,
+              transcript: finalTranscript,
+              summary: `Auto-dialer polite ${agent.language} call completed for ${nextBorrower.name} (${nextBorrower.accountType}).`,
+              endedAt: new Date(),
+            });
+          }
+          await updateCustomerCompliance(businessId, nextBorrower.id, {
+            recoveryStatus: 'called',
+          });
+          await advanceSequentialDialerAfterCall(businessId, call.id);
+        } catch (err) {
+          console.error('Demo sequential dialer turn error:', err);
+          await stopSequentialDialer(businessId, 'paused');
+        }
+      })();
+    }, 3500);
+  } catch (err) {
+    console.error('runNextSequentialCallForBusiness error:', err);
+    await stopSequentialDialer(businessId, 'paused');
+  }
 }
 
 async function startServer() {
@@ -1144,12 +1475,25 @@ async function startServer() {
           });
         }
 
+        if (aiResult.shouldEndCall && nextStatus === 'in_progress') {
+          nextStatus = 'completed';
+          updatedTranscript.push({
+            speaker: 'system',
+            text: 'AI politely concluded the call and hung up.',
+            timestamp: new Date().toISOString(),
+          });
+        }
+
         const updatedCall = await updateCallRecord(businessId, callId, {
           transcript: updatedTranscript,
           status: nextStatus,
           transferredToHuman,
           endedAt: nextStatus !== 'in_progress' ? new Date() : undefined,
         });
+
+        if (nextStatus !== 'in_progress') {
+          void advanceSequentialDialerAfterCall(businessId, callId);
+        }
 
         res.json({
           call: updatedCall,
@@ -1300,6 +1644,8 @@ async function startServer() {
         const billedMinutes = calculateCallMinutes(durationSeconds);
         const chargePaise = calculateChargePaise(billedMinutes);
         await recordBillingUsageForCall(businessId, billedMinutes, chargePaise);
+
+        void advanceSequentialDialerAfterCall(businessId, callId);
 
         res.json({ call: updated, billedMinutes, chargePaise });
       } catch (error: any) {
@@ -1655,6 +2001,26 @@ async function startServer() {
         );
       }
 
+      const aiTurnCount = nextTranscript.filter((t) => t.speaker === 'ai').length;
+      if (aiResult.shouldEndCall || aiTurnCount >= 8) {
+        nextTranscript.push({
+          speaker: 'system',
+          text: 'AI politely concluded the conversation and hung up.',
+          timestamp: new Date().toISOString(),
+        });
+        await updateCallRecord(call.businessId, call.id, {
+          transcript: nextTranscript,
+          status: 'completed',
+          endedAt: new Date(),
+        });
+        return res.type('text/xml').send(
+          buildTwimlHangup({
+            closingText: aiResult.reply,
+            agentLanguage: aiResult.detectedLanguage,
+          })
+        );
+      }
+
       await updateCallRecord(call.businessId, call.id, {
         transcript: nextTranscript,
       });
@@ -1843,6 +2209,8 @@ async function startServer() {
           const charge = calculateChargePaise(mins);
           await recordBillingUsageForCall(call.businessId, mins, charge);
         }
+
+        void advanceSequentialDialerAfterCall(call.businessId, call.id);
       } else if (recordingUrl) {
         await updateCallRecord(call.businessId, call.id, { recordingUrl });
       }
@@ -1891,6 +2259,8 @@ async function startServer() {
           const mins = calculateCallMinutes(duration);
           await recordBillingUsageForCall(call.businessId, mins, calculateChargePaise(mins));
         }
+
+        void advanceSequentialDialerAfterCall(call.businessId, call.id);
       }
       res.status(200).send('OK');
     } catch (error) {
@@ -1919,15 +2289,163 @@ async function startServer() {
           listMessageDispatches(businessId),
         ]);
 
+        const dialer = autoDialers.get(businessId);
         res.json({
           recoveryAgent,
           customers: customersList,
           campaigns,
           dispatches,
           messagingCapabilities: getMessagingCapabilities(),
+          autoDialer: dialer
+            ? {
+                running: dialer.running,
+                campaignId: dialer.campaignId,
+                callMode: dialer.callMode,
+                currentCallId: dialer.currentCallId,
+                currentCustomerName: dialer.currentCustomerName,
+              }
+            : {
+                running: false,
+                campaignId: null,
+                callMode: 'demo',
+                currentCallId: null,
+                currentCustomerName: '',
+              },
         });
       } catch (error: any) {
         res.status(500).json({ error: error.message || 'Failed to load recovery workspace' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/businesses/:businessId/recovery/campaigns/:campaignId/auto-start',
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const businessId = parsePositiveInt(req.params.businessId);
+        const campaignId = parsePositiveInt(req.params.campaignId);
+        if (!businessId || !campaignId) return res.status(400).json({ error: 'Invalid IDs' });
+
+        const user = req.authUser!;
+        const biz = await verifyBusinessAccess(businessId, user.uid, user.role);
+        if (!biz) return res.status(403).json({ error: 'Forbidden' });
+
+        const campaign = await getRecoveryCampaignById(businessId, campaignId);
+        if (!campaign) return res.status(404).json({ error: 'Campaign not found' });
+
+        const requestedMode: 'live' | 'demo' = req.body?.callMode === 'live' ? 'live' : 'demo';
+        if (requestedMode === 'live') {
+          const telConfig = await getTelephonyConfig(businessId);
+          const activeProviderKey = telConfig?.provider || 'demo';
+          const providerCaps = getTelephonyProvider(activeProviderKey);
+          const gate = evaluateOutgoingCallCompliance(
+            {
+              requestedMode: 'live',
+              consentObtained: true,
+              dncStatus: false,
+              optedOut: false,
+              isMarketingCall: false,
+              businessBulkMarketingEnabled: biz.bulkMarketingEnabled,
+              businessComplianceVerified: biz.complianceVerified,
+              telephonyCredentialsConfigured: providerCaps.credentialsConfigured,
+              telephonyComplianceApproved: telConfig?.complianceApproved ?? false,
+            },
+            activeProviderKey
+          );
+          if (!gate.allowed) {
+            return res.status(403).json({ error: gate.blockReason });
+          }
+          if (biz.balancePaise < RATE_PER_MINUTE_PAISE) {
+            return res.status(402).json({
+              error: 'Insufficient balance for Live PSTN auto-dialing.',
+            });
+          }
+        }
+
+        const allCustomers = await listCustomers(businessId);
+        const pendingCount = allCustomers.filter(
+          (c) => c.consentObtained && !c.dncStatus && !c.optedOut && c.recoveryStatus === 'pending'
+        ).length;
+        if (pendingCount === 0) {
+          return res.status(400).json({
+            error: 'No pending consented non-DNC borrowers left in today’s queue.',
+          });
+        }
+
+        await stopSequentialDialer(businessId, 'paused');
+        await updateRecoveryCampaignStatus(businessId, campaignId, {
+          status: 'active',
+          callMode: requestedMode,
+        });
+
+        const state: SequentialAutoDialerState = {
+          businessId,
+          campaignId,
+          callMode: requestedMode,
+          running: true,
+          currentCallId: null,
+          currentCustomerId: null,
+          currentCustomerName: '',
+          baseUrl: getPublicBaseUrl(req),
+          actorUid: user.uid,
+          actorEmail: user.email,
+        };
+        autoDialers.set(businessId, state);
+
+        await logAuditEvent({
+          businessId,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          action: 'SEQUENTIAL_AUTODIALER_STARTED',
+          resourceType: 'recovery_campaign',
+          resourceId: String(campaignId),
+          details: `Started 1-by-1 auto-dialer (${requestedMode}) for ${pendingCount} pending borrowers`,
+        });
+
+        void runNextSequentialCallForBusiness(businessId);
+
+        res.json({
+          running: true,
+          campaignId,
+          callMode: requestedMode,
+          pendingCount,
+        });
+      } catch (error: any) {
+        res.status(500).json({ error: error.message || 'Failed to start sequential auto-dialer' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/businesses/:businessId/recovery/campaigns/:campaignId/auto-stop',
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const businessId = parsePositiveInt(req.params.businessId);
+        const campaignId = parsePositiveInt(req.params.campaignId);
+        if (!businessId || !campaignId) return res.status(400).json({ error: 'Invalid IDs' });
+
+        const user = req.authUser!;
+        const biz = await verifyBusinessAccess(businessId, user.uid, user.role);
+        if (!biz) return res.status(403).json({ error: 'Forbidden' });
+
+        await stopSequentialDialer(businessId, 'paused');
+        await updateRecoveryCampaignStatus(businessId, campaignId, { status: 'paused' });
+
+        await logAuditEvent({
+          businessId,
+          actorUid: user.uid,
+          actorEmail: user.email,
+          action: 'SEQUENTIAL_AUTODIALER_STOPPED',
+          resourceType: 'recovery_campaign',
+          resourceId: String(campaignId),
+          details: 'User paused sequential auto-dialer',
+        });
+
+        res.json({ running: false, campaignId });
+      } catch (error: any) {
+        res.status(500).json({ error: error.message || 'Failed to pause auto-dialer' });
       }
     }
   );
