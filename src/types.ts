@@ -1,128 +1,223 @@
-export interface Portal {
-  name: string;
-  url: string;
-  keys: string[];
-  note: string;
-}
+export type NavTab =
+  | 'dashboard'
+  | 'recovery'
+  | 'agents'
+  | 'outgoing'
+  | 'incoming'
+  | 'live'
+  | 'history'
+  | 'billing'
+  | 'compliance'
+  | 'admin';
 
-export interface Category {
-  name: string;
-  sub: string;
-  tag: string;
-  color: string;
-  links: Portal[];
-}
-
-export interface JobItem {
-  title: string;
-  url: string;
-  source: string;
-  last_date?: string;
-  first_seen: string;
-  kind: 'job' | 'admit' | 'result' | 'all';
-  posts?: string;
-  vacancies?: number | string;
-  qualification?: string;
-}
-
-export interface UserProfile {
-  naam: string;
-  pita: string;
-  mata: string;
-  janm: string; // YYYY-MM-DD
-  mobile: string;
+export interface AuthUser {
+  uid: string;
   email: string;
-  pata: string;
-  pincode: string;
-  gender: 'male' | 'female' | 'other' | '';
-  rajya: string;
-  jila: string;
-  category: 'general' | 'obc' | 'sc' | 'st' | 'ews' | '';
-  marital: 'single' | 'married' | '';
-  education: string;
-  aadhaar: string; // 12 digits
-  aadhaar_last4?: string;
-  pan_number?: string;
-  voter_id?: string;
-  blood_group?: string;
-  // 10th & 12th & Higher Education (Admissions & Job forms)
-  board_10th?: string;
-  roll_10th?: string;
-  marks_10th?: string;
-  passing_year_10th?: string;
-  board_12th?: string;
-  roll_12th?: string;
-  marks_12th?: string;
-  stream_12th?: string;
-  passing_year_12th?: string;
-  college_name?: string;
-  graduation_degree?: string;
-  graduation_marks?: string;
-  // Vehicle / Driving Licence
-  vehicle_class?: string;
-  rto_office?: string;
-  // Passport / Verification
-  birth_place?: string;
-  passport_type?: string;
-  emergency_contact?: string;
-  emergency_phone?: string;
-  // Documents
-  photo_name?: string;
-  photo_data?: string; // base64
-  signature_name?: string;
-  signature_data?: string; // base64
-  marksheet_name?: string;
+  displayName: string;
+  role: 'admin' | 'business_owner';
 }
 
-export interface AiMessage {
-  id: string;
-  role: 'assistant' | 'user';
+export interface Business {
+  id: number;
+  ownerUid: string;
+  name: string;
+  industry: string;
+  contactPhone: string;
+  contactEmail: string;
+  traiDltId: string;
+  complianceVerified: boolean;
+  bulkMarketingEnabled: boolean;
+  recordingConsentRequired: boolean;
+  recordingRetentionDays: number;
+  balancePaise: number;
+  minutesUsed: number;
+  status: 'active' | 'suspended';
+  createdAt: string;
+}
+
+export interface Agent {
+  id: number;
+  businessId: number;
+  name: string;
+  language: 'Hindi' | 'English' | 'Hinglish';
+  voice: string;
+  purpose: string;
+  instructions: string;
+  disclosureText: string;
+  isActive: boolean;
+  isDemo: boolean;
+  createdAt: string;
+}
+
+export interface Customer {
+  id: number;
+  businessId: number;
+  name: string;
+  phone: string;
+  accountType: string;
+  lenderName: string;
+  dueAmountPaise: number;
+  dpdDays: number;
+  paymentAppLink: string;
+  recoveryStatus: string;
+  promiseDate: string;
+  consentObtained: boolean;
+  dncStatus: boolean;
+  optedOut: boolean;
+  notes: string;
+  createdAt: string;
+}
+
+export interface RecoveryCampaign {
+  id: number;
+  businessId: number;
+  name: string;
+  agentId: number | null;
+  dailyLimit: number;
+  callsCompleted: number;
+  agreedCount: number;
+  linksSentCount: number;
+  callMode: 'demo' | 'live';
+  autoSendLinks: boolean;
+  status: 'active' | 'paused' | 'completed';
+  createdAt: string;
+}
+
+export interface MessageDispatch {
+  id: number;
+  businessId: number;
+  customerId: number | null;
+  callId: number | null;
+  channel: 'whatsapp' | 'sms';
+  recipientName: string;
+  recipientPhone: string;
+  messageBody: string;
+  paymentLink: string;
+  provider: string;
+  providerMessageSid: string;
+  status: 'sent' | 'ready_free_launch' | 'failed';
+  createdAt: string;
+}
+
+export interface TranscriptTurn {
+  speaker: 'ai' | 'customer' | 'system';
   text: string;
   timestamp: string;
-  portal?: Portal;
-  suggestedAction?: {
-    label: string;
-    action: string;
-    portalName?: string;
+  language?: string;
+}
+
+export interface CallRecord {
+  id: number;
+  businessId: number;
+  agentId: number | null;
+  agentName: string;
+  customerId: number | null;
+  customerName: string;
+  customerPhone: string;
+  direction: 'outgoing' | 'incoming';
+  status:
+    | 'scheduled'
+    | 'in_progress'
+    | 'completed'
+    | 'missed'
+    | 'transferred'
+    | 'opted_out'
+    | 'dnc_blocked';
+  isDemo: boolean;
+  provider?: 'demo' | 'exotel' | 'twilio' | 'sip';
+  providerCallSid?: string;
+  failureReason?: string;
+  durationSeconds: number;
+  transcript: TranscriptTurn[];
+  summary: string;
+  recordingConsent: boolean;
+  recordingUrl: string;
+  scheduledAt: string | null;
+  retryCount: number;
+  maxRetries: number;
+  transferredToHuman: boolean;
+  startedAt: string | null;
+  endedAt: string | null;
+  createdAt: string;
+}
+
+export interface TelephonyProviderCapability {
+  id: 'demo' | 'exotel' | 'twilio' | 'sip';
+  name: string;
+  regionSupport: string;
+  credentialsConfigured: boolean;
+  requiredEnvVars: string[];
+  missingEnvVars: string[];
+  realCallingEnabled: boolean;
+  notes: string;
+}
+
+export interface TelephonyConfig {
+  id: number;
+  businessId: number;
+  provider: 'demo' | 'exotel' | 'twilio' | 'sip';
+  businessPhoneNumber: string;
+  defaultAgentId: number | null;
+  autoAnswer: boolean;
+  humanTransferNumber: string;
+  credentialsConfigured: boolean;
+  complianceApproved: boolean;
+  updatedAt: string;
+}
+
+export interface InvoiceRecord {
+  id: number;
+  businessId: number;
+  invoiceNumber: string;
+  periodLabel: string;
+  minutesBilled: number;
+  ratePerMinutePaise: number;
+  amountPaise: number;
+  status: string;
+  createdAt: string;
+}
+
+export interface AuditLogRecord {
+  id: number;
+  businessId: number | null;
+  actorUid: string;
+  actorEmail: string;
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  details: string;
+  createdAt: string;
+}
+
+export interface DashboardData {
+  business: Business;
+  metrics: {
+    totalCalls: number;
+    successfulCalls: number;
+    missedCalls: number;
+    totalDurationSeconds: number;
+    activeAgents: number;
+    incomingCalls: number;
+    outgoingCalls: number;
+    minutesUsed: number;
+    balancePaise: number;
   };
+  recentCalls: CallRecord[];
 }
 
-export interface FillReportItem {
-  k: string;
-  st: 'ok' | 'warn' | 'bad' | 'skip';
-  msg: string;
-}
-
-export interface SvcDetail {
-  direct?: string;
-  info?: string;
-  ask?: string;
-  yesLabel?: string;
-  noLabel?: string;
-  yesUrl?: string;
-  noUrl?: string;
-  yesSay?: string;
-  noSay?: string;
-}
-
-export interface AiConfig {
-  key: string;
-  base: string;
-  model: string;
-  autoSpeed: number; // ms delay between typing
-}
-
-export interface NaradNative {
-  isNative(): boolean;
-  openSite(url: string): void;
-  closeSite(): void;
-  aiFill(profileJson: string, key: string, base: string, model: string): void;
-  clickText(text: string): void;
-}
-
-declare global {
-  interface Window {
-    NaradNative?: NaradNative;
-    onNaradStatus?: (msg: string) => void;
-  }
+export interface IntegrationsMeta {
+  ai: {
+    provider: string;
+    displayName: string;
+    configured: boolean;
+  };
+  telephonyProviders: TelephonyProviderCapability[];
+  paymentGateway: {
+    provider: string;
+    configured: boolean;
+    liveCollectionEnabled: boolean;
+    requiredEnvVars: string[];
+    missingEnvVars: string[];
+    notice: string;
+  };
 }

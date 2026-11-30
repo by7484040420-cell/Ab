@@ -1,36 +1,58 @@
-# Narad AI - Sarkari Form & Ticket Auto-Filler
+# VYRO CONNECT AI
 
-Narad AI is a complete React web application that automates government recruitment applications and IRCTC train ticket bookings.
+Mobile-first, multi-tenant AI Voice Calling platform for automated outgoing and incoming customer calls in **Hindi, English, and Hinglish**.
 
-## Key Features
+## Architecture
 
-1. **AI Auto-Form & Ticket Engine (`WorkScreen`)**:
-   - Auto-fills personal details (Full Name, Father's Name, Mother's Name, DOB, Gender, Mobile, Email, Full Address, Pincode, Category, State, District, Marital Status).
-   - Dedicated IRCTC Tatkal & General Train Ticket booking assistant.
-   - **Handover for Security**: Once all form fields are filled, Narad AI pauses and prompts the user to enter only the Security Image CAPTCHA and Mobile/Bank OTP.
-   - Includes 1-Click Auto-Fill Bookmarklet Script for direct execution on official websites.
+- **Frontend**: React 19 + TypeScript + Tailwind CSS v4 (mobile-first responsive SaaS dashboard with dark navy, crisp white, and electric blue theme).
+- **Backend**: Node.js + Express (`server.ts`) with server-side authentication verification and strict multi-tenant access checks.
+- **Database**: Cloud SQL (PostgreSQL) via Drizzle ORM (`src/db/schema.ts`, `src/db/index.ts`, `src/db/repository.ts`).
+- **Authentication**: Firebase Authentication (`src/lib/firebase.ts` on client, `src/lib/firebase-admin.ts` + `src/middleware/auth.ts` on server).
+- **Pluggable Voice AI (`src/server/ai/provider.ts`)**: Modular `VoiceAiProvider` interface currently wired to `@google/genai` (`gemini-4-hydrogen`) on the server.
+- **Pluggable Telephony (`src/server/telephony/provider.ts`)**: Modular `TelephonyProvider` adapters for `demo`, `exotel`, `twilio`, and `sip`. Live carrier calls remain disabled in Demo Mode until credentials, DLT verification, and customer consent are active.
+- **Billing (`src/server/billing/provider.ts`)**: Usage-based minute accounting (INR) with demo statements. Real payment collection remains disabled until a payment gateway is configured.
 
-2. **Official Government Directory (`HomeView`)**:
-   - 85+ verified official central and state government portals (`.gov.in` / `.nic.in`).
-   - 13 comprehensive categories (IRCTC & Ticket, Jobs & Exams, Admit Cards, Results, Documents & Identity, Land & Property, Govt Loans, Scholarships, Schemes, Insurance, etc.).
-   - Live notifications feed for ongoing recruitments (Railway RRB, SSC CGL/GD, Bihar Police, UP Police, etc.).
-   - Intelligent Hindi/Hinglish search engine with synonym matching and spelling tolerance.
+## Setup Instructions
 
-3. **Narad AI Assistant (`ChatView`)**:
-   - Conversational AI in Hindi / Hinglish.
-   - Connects live to Gemini API or Groq API, with a built-in intelligent offline advisor for all recruitment rules, eligibility, fees, deadlines, and portals.
-   - Automatic portal detection and one-click launch buttons.
+1. **Install dependencies**:
+   ```bash
+   npm install
+   ```
+2. **Environment variables**:
+   Copy `.env.example` and configure your server secrets (`GEMINI_API_KEY`, `SQL_HOST`, `SQL_DB_NAME`, `SQL_USER`, `SQL_PASSWORD`, `SQL_ADMIN_USER`, `SQL_ADMIN_PASSWORD`, and optional `ADMIN_EMAIL`). Never expose private API keys in frontend code.
+3. **Push PostgreSQL schema**:
+   ```bash
+   npx drizzle-kit push --config=src/db/drizzle.config.ts
+   ```
+4. **Run locally (port 3000)**:
+   ```bash
+   npm run dev
+   ```
 
-4. **Mera Profile & Digital Locker (`ProfileView`)**:
-   - Save applicant profile once in local browser storage.
-   - "Sample Data Bharo" button for instant one-click testing.
-   - Attachment tracker for Photo, Signature, and 10th Marksheet.
+## Enabling Live Integrations (Post-Demo)
 
-5. **AI Settings (`SettingsView`)**:
-   - Configure free Gemini / Groq API keys, base URLs, and auto-typing speeds.
+- **Voice AI**: Set `GEMINI_API_KEY` on the server (or add a custom adapter in `src/server/ai/provider.ts`).
+- **Indian / Global Telephony**:
+  - **Exotel**: Configure `EXOTEL_API_KEY`, `EXOTEL_API_TOKEN`, `EXOTEL_SID`, complete TRAI DLT Entity registration, and verify compliance.
+  - **Twilio**: Configure `TWILIO_ACCOUNT_SID` and `TWILIO_AUTH_TOKEN`.
+  - **Custom SIP Trunk**: Configure `SIP_TRUNK_URI` and media stream bridge.
+- **Payment Gateway**: Set `PAYMENT_GATEWAY_PROVIDER`, `PAYMENT_GATEWAY_KEY_ID`, and `PAYMENT_GATEWAY_KEY_SECRET` after merchant approval.
 
-## Tech Stack
-- React 19 + TypeScript
-- Vite 6
-- Tailwind CSS 4
-- Lucide React Icons
+## Compliance & Telecom Safeguards
+
+- Outgoing calls block **DNC** and **Opted-Out** contacts automatically and require explicit customer consent.
+- Bulk marketing calls are disabled by default and require explicit opt-in and DLT verification.
+- AI agents disclose that they are automated AI assistants and never impersonate humans.
+- Call recordings are linked only when recording consent is granted, with configurable retention windows and immutable audit logs.
+
+## Deployment Instructions
+
+1. Build the production frontend bundle:
+   ```bash
+   npm run build
+   ```
+2. Start the production server (`NODE_ENV=production` on port `3000`):
+   ```bash
+   NODE_ENV=production npm start
+   ```
+3. Ensure Cloud SQL Auth Proxy / PostgreSQL socket access and Firebase Admin project configuration (`firebase-applet-config.json`) are attached in your Cloud Run / container environment.
